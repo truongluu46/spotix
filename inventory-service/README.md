@@ -41,3 +41,31 @@ the catalog commit; admin JWT authorization and writes belong to the next phase.
 ```
 
 No private JWT signing key is needed by Inventory.
+
+## Schema and domain
+
+`V1__business.sql` owns `events`, `shows`, `show_seats` and `reservations`.
+Seats are unique within a show, prices are positive integer VND amounts, and
+seat status determines whether an owner and hold expiry must be present.
+Reservations intentionally have no foreign keys to shows/seats: rejected
+commands and release-before-reserve tombstones may refer to missing resources.
+No Auth/Booking tables are queried or referenced by foreign keys.
+
+The `core.domain` records/enums and `core.ports` interfaces have no Spring,
+HTTP or JDBC dependencies. The initial ports are read contracts; write/locking
+operations will be added with the reservation use cases.
+
+### PostgreSQL tests
+
+Use an **isolated test database**, with a user allowed to create schemas:
+
+```powershell
+$env:INVENTORY_TEST_DB_URL = 'jdbc:postgresql://localhost:5433/inventory_test_db'
+$env:INVENTORY_TEST_DB_USERNAME = 'inventory_app'
+$env:INVENTORY_TEST_DB_PASSWORD = '<test database password>'
+.\mvnw.cmd verify
+```
+
+Each test class creates, migrates and drops its own randomly named schema.
+Without `INVENTORY_TEST_DB_URL`, PostgreSQL tests are skipped; domain tests
+still run. A skipped test is not evidence of database compatibility.

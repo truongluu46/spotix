@@ -1,0 +1,10 @@
+package com.spotix.inventoryservice.core.ports;
+
+import com.spotix.inventoryservice.core.domain.ShowSeat;
+import java.util.List;
+import java.util.UUID;
+
+public interface SeatStore {
+    /** Ordered by seatCode ASC, id ASC. Visibility of the show is checked by the use case. */
+    List<ShowSeat> findByShowId(UUID showId);
+}
