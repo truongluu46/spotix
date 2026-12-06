@@ -15,5 +15,21 @@ services:
       timeout: 3s
       retries: 10
 
+  inventory-db-init:
+    image: postgres:17
+    profiles: [inventory]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGPASSWORD: ${DB_PASSWORD}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:-}
+    volumes:
+      - ./infrastructure/postgres/create-inventory.sql:/init/create-inventory.sql:ro
+    entrypoint: [psql, -f, /init/create-inventory.sql]
+
 volumes:
   postgres_data:
