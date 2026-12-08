@@ -20,6 +20,7 @@ spring:
       fail-on-unknown-properties: true
 
 inventory:
+  hold-duration-seconds: ${INVENTORY_HOLD_DURATION_SECONDS:300}
   jwt:
     public-key: ${INVENTORY_JWT_PUBLIC_KEY:}
 

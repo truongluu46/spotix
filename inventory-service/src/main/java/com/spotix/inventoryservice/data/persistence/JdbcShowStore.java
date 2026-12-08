@@ -52,6 +52,12 @@ public class JdbcShowStore implements ShowStore {
     }
 
     @Override
+    public Optional<Show> lockShared(UUID id) {
+        return jdbc.query("SELECT " + COLUMNS + " FROM shows WHERE id = ? FOR SHARE", MAPPER, id)
+                .stream().findFirst();
+    }
+
+    @Override
     public Show publish(UUID id) {
         return jdbc.queryForObject("UPDATE shows SET status = 'PUBLISHED' WHERE id = ? RETURNING " + COLUMNS,
                 MAPPER, id);

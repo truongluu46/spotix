@@ -22,4 +22,10 @@ public record Reservation(UUID bookingId, UUID showId, UUID showSeatId, Reservat
             throw new IllegalArgumentException("Held and sold reservations require a price snapshot and expiry");
         }
     }
+
+    public void requireIdentity(UUID expectedShowId, UUID expectedSeatId) {
+        if (!showId.equals(expectedShowId) || !showSeatId.equals(expectedSeatId)) {
+            throw new IllegalArgumentException("Command show and seat do not match the reservation");
+        }
+    }
 }

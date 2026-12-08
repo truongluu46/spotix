@@ -47,6 +47,7 @@ No private JWT signing key is needed by Inventory.
 ## Schema and domain
 
 `V1__business.sql` owns `events`, `shows`, `show_seats` and `reservations`.
+`V2__messaging.sql` adds the transactional inbox and outbox.
 Seats are unique within a show, prices are positive integer VND amounts, and
 seat status determines whether an owner and hold expiry must be present.
 Reservations intentionally have no foreign keys to shows/seats: rejected
@@ -128,3 +129,15 @@ password at the prompt):
 ```powershell
 psql -h localhost -p 5433 -U inventory_app -d inventory_db -v ON_ERROR_STOP=1 -f demo/seed-catalog.sql
 ```
+
+## Seat commands
+
+`ReserveSeatUseCase` handles a version 1 command envelope. It checks the
+command deadline and active sale window against PostgreSQL time, locks the
+reservation, show, and seat, then records the seat change, price snapshot,
+inbox and outbox in one transaction. Set `INVENTORY_HOLD_DURATION_SECONDS`
+to override the 300-second hold. Repeat delivery of the same event ID is a
+no-op. A new event ID for the same booking re-emits its stored outcome.
+
+The command use case can be called directly by integration tests. Public HTTP
+exposes catalog reads and admin writes.

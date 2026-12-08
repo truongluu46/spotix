@@ -11,5 +11,6 @@ public interface ShowStore {
     Optional<Show> findPublishedById(UUID id);
     void insert(Show show);
     Optional<Show> lockForUpdate(UUID id);
+    Optional<Show> lockShared(UUID id);
     Show publish(UUID id);
 }
