@@ -1,5 +1,8 @@
 package com.spotix.inventoryservice;
 
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.spotix.inventoryservice.core.domain.ReservationStatus;
 import com.spotix.inventoryservice.core.ports.DatabaseClock;
 import com.spotix.inventoryservice.core.ports.ReservationStore;
@@ -8,12 +11,20 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.security.oauth2.jwt.*;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import tools.jackson.databind.ObjectMapper;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPublicKey;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -27,6 +38,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @EnabledIfEnvironmentVariable(named = "INVENTORY_TEST_DB_URL", matches = ".+")
 class CatalogIntegrationTests {
     static PostgresTestDatabase database;
+    static Path publicKey;
+    static JwtEncoder encoder;
     static final UUID EVENT = id(1);
     static final UUID NEWER_EVENT = id(2);
     static final UUID DRAFT_EVENT = id(3);
@@ -41,20 +54,31 @@ class CatalogIntegrationTests {
     @Autowired MockMvc http;
     @Autowired ReservationStore reservations;
     @Autowired DatabaseClock clock;
+    @Autowired ObjectMapper json;
 
     @DynamicPropertySource
-    static void properties(DynamicPropertyRegistry registry) {
+    static void properties(DynamicPropertyRegistry registry) throws Exception {
+        var generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        var keys = generator.generateKeyPair();
+        var rsa = new RSAKey.Builder((RSAPublicKey) keys.getPublic()).privateKey(keys.getPrivate()).build();
+        encoder = new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(rsa)));
+        publicKey = Files.createTempFile("inventory-test-public", ".pem");
+        var pem = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(keys.getPublic().getEncoded());
+        Files.writeString(publicKey, "-----BEGIN PUBLIC KEY-----\n" + pem + "\n-----END PUBLIC KEY-----\n");
         database = new PostgresTestDatabase();
         registry.add("spring.datasource.url", () -> database.url);
         registry.add("spring.datasource.username", () -> database.username);
         registry.add("spring.datasource.password", () -> database.password);
         registry.add("spring.flyway.default-schema", () -> database.schema);
         registry.add("spring.flyway.schemas", () -> database.schema);
+        registry.add("inventory.jwt.public-key", () -> publicKey.toUri().toString());
     }
 
     @AfterAll
-    static void cleanup() {
+    static void cleanup() throws Exception {
         if (database != null) database.close();
+        if (publicKey != null) Files.deleteIfExists(publicKey);
     }
 
     @BeforeEach
@@ -181,11 +205,87 @@ class CatalogIntegrationTests {
     void healthIsPublicButWritesAndUnknownRoutesRemainForbidden() throws Exception {
         http.perform(get("/actuator/health")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
-        for (var path : new String[]{"/api/events", "/api/admin/events", "/api/shows/" + SHOW + "/seats"}) {
+        for (var path : new String[]{"/api/events", "/api/shows/" + SHOW + "/seats"}) {
             http.perform(post(path).contentType("application/json").content("{}"))
                     .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("FORBIDDEN"));
         }
         http.perform(get("/api/private")).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void adminWritesRequireValidAdminToken() throws Exception {
+        var path = "/api/admin/events";
+        http.perform(post(path).header("X-Request-Id", "admin-test"))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.requestId").value("admin-test"));
+        http.perform(post(path).header("Authorization", bearer("USER", "spotix-api")))
+                .andExpect(status().isForbidden());
+        http.perform(post(path).header("Authorization", bearer("ADMIN", "other-api")))
+                .andExpect(status().isUnauthorized());
+        http.perform(post(path).header("Authorization", bearer("ADMIN", "spotix-api"))
+                        .contentType("application/json").content("{"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_INPUT"));
+    }
+
+    @Test
+    void adminCanCreateCatalogAndPublishOnlyAfterAddingSeats() throws Exception {
+        var authorization = bearer("ADMIN", "spotix-api");
+        var event = http.perform(post("/api/admin/events").header("Authorization", authorization)
+                        .contentType("application/json").content("""
+                                {"title":"New concert","venue":"Hall"}
+                                """))
+                .andExpect(status().isCreated()).andReturn();
+        var eventId = json.readTree(event.getResponse().getContentAsString()).get("id").asText();
+        var now = clock.now();
+        var showBody = """
+                {"startsAt":"%s","saleOpensAt":"%s","saleClosesAt":"%s"}
+                """.formatted(now.plusSeconds(7200), now.plusSeconds(3600), now.plusSeconds(7100));
+        var show = http.perform(post("/api/admin/events/{id}/shows", eventId).header("Authorization", authorization)
+                        .contentType("application/json").content(showBody))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("DRAFT")).andReturn();
+        var showId = json.readTree(show.getResponse().getContentAsString()).get("id").asText();
+        var adminShowPath = "/api/admin/shows/" + showId;
+
+        http.perform(get("/api/events/{id}", eventId)).andExpect(status().isNotFound());
+        http.perform(post(adminShowPath + "/publish").header("Authorization", authorization))
+                .andExpect(status().isConflict());
+        http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
+                        .contentType("application/json").content("""
+                                {"seats":[{"seatCode":"A3","price":150000.5}]}
+                                """))
+                .andExpect(status().isBadRequest());
+        http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
+                        .contentType("application/json").content("""
+                                {"seats":[{"seatCode":"A1","price":150000}]}
+                                """))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.count").value(1));
+        http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
+                        .contentType("application/json").content("""
+                                {"seats":[{"seatCode":"A2","price":150000},{"seatCode":"A1","price":150000}]}
+                                """))
+                .andExpect(status().isConflict());
+        for (int attempt = 0; attempt < 2; attempt++) {
+            http.perform(post(adminShowPath + "/publish").header("Authorization", authorization))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PUBLISHED"));
+        }
+        http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
+                        .contentType("application/json").content("""
+                                {"seats":[{"seatCode":"A3","price":150000}]}
+                                """))
+                .andExpect(status().isConflict());
+        http.perform(get("/api/events/{id}", eventId)).andExpect(status().isOk());
+        http.perform(get("/api/shows/{id}/seats", showId)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.seats.length()").value(1))
+                .andExpect(jsonPath("$.seats[0].seatCode").value("A1"));
+    }
+
+    private String bearer(String role, String audience) {
+        var now = Instant.now();
+        var claims = JwtClaimsSet.builder().issuer("spotix-auth").audience(List.of(audience))
+                .subject(UUID.randomUUID().toString()).issuedAt(now).expiresAt(now.plusSeconds(900))
+                .claim("roles", List.of(role)).build();
+        return "Bearer " + encoder.encode(JwtEncoderParameters.from(
+                JwsHeader.with(org.springframework.security.oauth2.jose.jws.SignatureAlgorithm.RS256).build(),
+                claims)).getTokenValue();
     }
 
     @Test

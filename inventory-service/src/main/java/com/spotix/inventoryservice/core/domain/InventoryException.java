@@ -1,7 +1,7 @@
 package com.spotix.inventoryservice.core.domain;
 
 public class InventoryException extends RuntimeException {
-    public enum Code { INVALID_INPUT, NOT_FOUND }
+    public enum Code { INVALID_INPUT, NOT_FOUND, CONFLICT }
 
     private final Code code;
 

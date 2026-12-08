@@ -10,4 +10,6 @@ public interface EventStore {
     /** Only events with a PUBLISHED show, ordered by createdAt DESC, id DESC. */
     Page<Event> findPublished(PageRequest page);
     Optional<Event> findPublishedById(UUID id);
+    boolean exists(UUID id);
+    Event insert(UUID id, String title, String description, String venue);
 }

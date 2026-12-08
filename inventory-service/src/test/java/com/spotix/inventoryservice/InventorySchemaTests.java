@@ -43,7 +43,8 @@ class InventorySchemaTests {
                 SELECT table_name FROM information_schema.tables
                 WHERE table_schema = ? AND table_name <> 'flyway_schema_history'
                 """, String.class, database.schema))
-                .containsExactlyInAnyOrder("events", "shows", "show_seats", "reservations");
+                .containsExactlyInAnyOrder("events", "shows", "show_seats", "reservations",
+                        "inbox_messages", "outbox_events");
     }
 
     @Test
