@@ -1,6 +1,8 @@
 package com.spotix.inventoryservice;
 
+import com.spotix.inventoryservice.core.application.ConfirmSeatUseCase;
 import com.spotix.inventoryservice.core.application.ReserveSeatUseCase;
+import com.spotix.inventoryservice.core.domain.ConfirmSeat;
 import com.spotix.inventoryservice.core.domain.Envelope;
 import com.spotix.inventoryservice.core.domain.ReserveSeat;
 import com.spotix.inventoryservice.core.domain.ReservationStatus;
@@ -20,6 +22,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +36,7 @@ class ReservationIntegrationTests {
     static PostgresTestDatabase database;
 
     @Autowired ReserveSeatUseCase reserve;
+    @Autowired ConfirmSeatUseCase confirm;
     @Autowired ReservationStore reservations;
     @Autowired SeatStore seats;
     @Autowired DatabaseClock clock;
@@ -128,12 +132,99 @@ class ReservationIntegrationTests {
         assertThat(outcomeTypes(command.eventId())).containsExactly("SeatReserved");
     }
 
+    @Test
+    void soldConfirmationReplaysFromSnapshotAfterDeadline() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        var first = confirmCommand(bookingId);
+        confirm.execute(first);
+        confirm.execute(first);
+        var seat = seats.findByShowId(showId).getFirst();
+        assertThat(seat.status()).isEqualTo(SeatStatus.SOLD);
+        assertThat(seat.ownerBookingId()).isEqualTo(bookingId);
+        assertThat(seat.holdExpiresAt()).isNull();
+        assertThat(seat.version()).isEqualTo(2);
+        assertThat(outcomeTypes(first.eventId())).containsExactly("SeatSold");
+
+        database.jdbc.update("""
+                UPDATE reservations SET expires_at = clock_timestamp() - interval '1 second' WHERE booking_id = ?
+                """, bookingId);
+        var sold = reservations.findByBookingId(bookingId).orElseThrow();
+        assertThat(sold.status()).isEqualTo(ReservationStatus.SOLD);
+        assertThat(sold.amount()).isEqualTo(PRICE);
+        assertThat(sold.expiresAt()).isBefore(clock.now());
+
+        var replay = confirmCommand(bookingId);
+        confirm.execute(replay);
+        assertThat(outcomeTypes(replay.eventId())).containsExactly("SeatSold");
+        assertThat(seats.findByShowId(showId).getFirst()).isEqualTo(seat);
+        assertThat(reservations.findByBookingId(bookingId)).contains(sold);
+        assertThat(database.jdbc.queryForObject("""
+                SELECT payload->'payload'->>'amount' FROM outbox_events
+                WHERE event_type = 'SeatSold' AND payload->>'causationId' = ?
+                """, Long.class, replay.eventId().toString())).isEqualTo(PRICE);
+    }
+
+    @Test
+    void lateConfirmationExpiresHoldAndEmitsBothOutcomes() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        database.jdbc.update("""
+                WITH expired AS (
+                    UPDATE reservations SET expires_at = clock_timestamp() - interval '1 second'
+                    WHERE booking_id = ? RETURNING expires_at, show_seat_id
+                )
+                UPDATE show_seats SET hold_expires_at = expired.expires_at
+                FROM expired WHERE show_seats.id = expired.show_seat_id
+                """, bookingId);
+        var command = confirmCommand(bookingId);
+        confirm.execute(command);
+        confirm.execute(command);
+        assertThat(outcomeTypes(command.eventId()))
+                .containsExactlyInAnyOrder("SeatExpired", "SeatConfirmationRejected");
+        var expired = reservations.findByBookingId(bookingId).orElseThrow();
+        assertThat(expired.status()).isEqualTo(ReservationStatus.EXPIRED);
+        assertThat(expired.reason()).isEqualTo("HOLD_EXPIRED");
+        assertThat(expired.amount()).isEqualTo(PRICE);
+        var available = seats.findByShowId(showId).getFirst();
+        assertThat(available.status()).isEqualTo(SeatStatus.AVAILABLE);
+        assertThat(available.ownerBookingId()).isNull();
+        assertThat(available.holdExpiresAt()).isNull();
+        assertThat(available.version()).isEqualTo(2);
+
+        var replay = confirmCommand(bookingId);
+        confirm.execute(replay);
+        assertThat(outcomeTypes(replay.eventId())).containsExactly("SeatConfirmationRejected");
+        assertThat(seats.findByShowId(showId).getFirst()).isEqualTo(available);
+    }
+
+    @Test
+    void confirmationRollsBackOnMissingReservationOrWrongOwner() {
+        var bookingId = UUID.randomUUID();
+        var command = confirmCommand(bookingId);
+        assertThatThrownBy(() -> confirm.execute(command)).isInstanceOf(IllegalStateException.class);
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        database.jdbc.update("UPDATE show_seats SET owner_booking_id = ? WHERE id = ?", UUID.randomUUID(), seatId);
+        assertThatThrownBy(() -> confirm.execute(command)).isInstanceOf(IllegalStateException.class);
+        assertThat(outcomeTypes(command.eventId())).isEmpty();
+        assertThat(reservations.findByBookingId(bookingId).orElseThrow().status()).isEqualTo(ReservationStatus.HELD);
+
+        database.jdbc.update("UPDATE show_seats SET owner_booking_id = ? WHERE id = ?", bookingId, seatId);
+        confirm.execute(command);
+        assertThat(outcomeTypes(command.eventId())).containsExactly("SeatSold");
+    }
+
     private Envelope<ReserveSeat> reserveCommand(UUID bookingId, Instant deadline) {
         return new Envelope<>(UUID.randomUUID(), "ReserveSeat", 1, clock.now(), bookingId, null,
                 bookingId, new ReserveSeat(showId, seatId, deadline));
     }
 
-    private java.util.List<String> outcomeTypes(UUID cause) {
+    private Envelope<ConfirmSeat> confirmCommand(UUID bookingId) {
+        return new Envelope<>(UUID.randomUUID(), "ConfirmSeat", 1, clock.now(), bookingId, null,
+                bookingId, new ConfirmSeat(showId, seatId));
+    }
+
+    private List<String> outcomeTypes(UUID cause) {
         return database.jdbc.queryForList("SELECT event_type FROM outbox_events WHERE payload->>'causationId' = ?",
                 String.class, cause.toString());
     }

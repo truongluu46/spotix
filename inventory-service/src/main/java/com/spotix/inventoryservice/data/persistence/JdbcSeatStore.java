@@ -68,4 +68,25 @@ public class JdbcSeatStore implements SeatStore {
             throw new IllegalStateException("Locked seat could not be held");
         }
     }
+
+    @Override
+    public boolean sell(UUID id, UUID showId, UUID bookingId) {
+        return jdbc.update("""
+                UPDATE show_seats SET status = 'SOLD', hold_expires_at = NULL, version = version + 1
+                WHERE id = ? AND show_id = ? AND status = 'HELD' AND owner_booking_id = ?
+                  AND hold_expires_at > clock_timestamp()
+                """, id, showId, bookingId) == 1;
+    }
+
+    @Override
+    public void release(UUID id, UUID showId, UUID bookingId) {
+        int updated = jdbc.update("""
+                UPDATE show_seats
+                SET status = 'AVAILABLE', owner_booking_id = NULL, hold_expires_at = NULL, version = version + 1
+                WHERE id = ? AND show_id = ? AND status = 'HELD' AND owner_booking_id = ?
+                """, id, showId, bookingId);
+        if (updated != 1) {
+            throw new IllegalStateException("Locked seat could not be released");
+        }
+    }
 }

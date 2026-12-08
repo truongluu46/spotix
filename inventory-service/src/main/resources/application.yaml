@@ -18,6 +18,7 @@ spring:
   jackson:
     deserialization:
       fail-on-unknown-properties: true
+      accept-float-as-int: false
 
 inventory:
   hold-duration-seconds: ${INVENTORY_HOLD_DURATION_SECONDS:300}

@@ -250,6 +250,11 @@ class CatalogIntegrationTests {
                 .andExpect(status().isConflict());
         http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
                         .contentType("application/json").content("""
+                                {"seats":[{"seatCode":"A3","price":150000.5}]}
+                                """))
+                .andExpect(status().isBadRequest());
+        http.perform(post(adminShowPath + "/seats").header("Authorization", authorization)
+                        .contentType("application/json").content("""
                                 {"seats":[{"seatCode":"A1","price":150000}]}
                                 """))
                 .andExpect(status().isCreated()).andExpect(jsonPath("$.count").value(1));

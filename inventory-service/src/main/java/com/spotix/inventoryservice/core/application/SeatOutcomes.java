@@ -42,6 +42,20 @@ public class SeatOutcomes {
                 Map.of("reservationStatus", reservation.status()));
     }
 
+    void confirmationRejected(Reservation reservation, UUID cause, Instant time) {
+        var reason = reservation.reason();
+        if (reason == null) {
+            reason = switch (reservation.status()) {
+                case EXPIRED -> "HOLD_EXPIRED";
+                case RELEASED -> "RESERVATION_RELEASED";
+                case REJECTED -> "RESERVATION_REJECTED";
+                default -> throw new IllegalStateException("Cannot reject a confirmation with this reservation status");
+            };
+        }
+        append(reservation, cause, time, "SeatConfirmationRejected", "seat.confirm-rejected",
+                Map.of("reservationStatus", reservation.status(), "reason", reason));
+    }
+
     private void append(Reservation reservation, UUID cause, Instant time, String type, String routingKey,
                         Map<String, Object> details) {
         var payload = new HashMap<>(details);

@@ -24,6 +24,13 @@ public record ShowSeat(UUID id, UUID showId, String seatCode, long price, String
         }
     }
 
+    public void requireHeldFor(Reservation reservation) {
+        if (status != SeatStatus.HELD || !reservation.bookingId().equals(ownerBookingId)
+                || !holdExpiresAt.equals(reservation.expiresAt())) {
+            throw new IllegalStateException("Held seat does not match the reservation owner or deadline");
+        }
+    }
+
     @Override
     public String toString() {
         return "ShowSeat[id=" + id + ", status=" + status + "]";

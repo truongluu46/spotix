@@ -2,6 +2,7 @@ package com.spotix.inventoryservice.configuration;
 
 import com.spotix.inventoryservice.core.application.GetEventUseCase;
 import com.spotix.inventoryservice.core.application.CatalogAdminUseCase;
+import com.spotix.inventoryservice.core.application.ConfirmSeatUseCase;
 import com.spotix.inventoryservice.core.application.GetShowSeatsUseCase;
 import com.spotix.inventoryservice.core.application.ListEventsUseCase;
 import com.spotix.inventoryservice.core.application.ReserveSeatUseCase;
@@ -29,6 +30,12 @@ public class ApplicationConfiguration {
                                           SeatStore seats, DatabaseClock clock, SeatOutcomes outcomes,
                                           @Value("${inventory.hold-duration-seconds}") long holdSeconds) {
         return new ReserveSeatUseCase(inbox, reservations, shows, seats, clock, outcomes, holdSeconds);
+    }
+
+    @Bean
+    ConfirmSeatUseCase confirmSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatStore seats,
+                                          DatabaseClock clock, SeatOutcomes outcomes) {
+        return new ConfirmSeatUseCase(inbox, reservations, seats, clock, outcomes);
     }
 
     @Bean

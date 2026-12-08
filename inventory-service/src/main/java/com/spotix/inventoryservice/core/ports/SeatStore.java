@@ -13,4 +13,6 @@ public interface SeatStore {
     void insertAll(List<ShowSeat> seats);
     Optional<ShowSeat> lockById(UUID id, UUID showId);
     void hold(UUID id, UUID showId, UUID bookingId, Instant expiresAt);
+    boolean sell(UUID id, UUID showId, UUID bookingId);
+    void release(UUID id, UUID showId, UUID bookingId);
 }
