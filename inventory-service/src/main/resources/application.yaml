@@ -19,6 +19,10 @@ spring:
     deserialization:
       fail-on-unknown-properties: true
 
+inventory:
+  jwt:
+    public-key: ${INVENTORY_JWT_PUBLIC_KEY:}
+
 management:
   endpoints:
     web:

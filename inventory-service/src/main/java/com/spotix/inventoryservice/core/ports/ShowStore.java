@@ -9,4 +9,7 @@ public interface ShowStore {
     /** PUBLISHED shows ordered by startsAt ASC, id ASC. */
     List<Show> findPublishedByEventId(UUID eventId);
     Optional<Show> findPublishedById(UUID id);
+    void insert(Show show);
+    Optional<Show> lockForUpdate(UUID id);
+    Show publish(UUID id);
 }

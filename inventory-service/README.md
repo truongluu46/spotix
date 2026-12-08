@@ -31,8 +31,10 @@ Flyway; schema changes are versioned migrations, never Hibernate auto-update.
    `INVENTORY_DB_USERNAME`.
 4. Check `GET http://localhost:8082/actuator/health` returns `{"status":"UP"}`.
 
-Public catalog reads and health are available without a token. Other routes and
-all writes are denied. Admin JWT authorization and writes belong to the next phase.
+Public catalog reads and health are available without a token. To use the admin
+API, set `INVENTORY_JWT_PUBLIC_KEY=file:../auth-service/secrets/public.pem` or
+point it at the corresponding Auth public PEM. The service also supports
+catalog-only startup with the key unset.
 
 ## Build
 
@@ -52,8 +54,7 @@ commands and release-before-reserve tombstones may refer to missing resources.
 No Auth/Booking tables are queried or referenced by foreign keys.
 
 The `core.domain` records/enums and `core.ports` interfaces have no Spring,
-HTTP or JDBC dependencies. The initial ports are read contracts; write/locking
-operations will be added with the reservation use cases.
+HTTP or JDBC dependencies.
 
 ### PostgreSQL tests
 
@@ -99,6 +100,31 @@ fieldErrors}`; valid `X-Request-Id` values are echoed, otherwise a UUID is gener
 
 `CatalogIntegrationTests` exercises the real Spring Boot configuration, Security,
 Flyway and JDBC on PostgreSQL, including visibility, pagination, money above
-32-bit range, null reservation snapshots, error responses and denied writes.
-There is no production/demo seed yet, so a fresh database correctly returns an
-empty catalog. Catalog administration is the next implementation step.
+32-bit range, null reservation snapshots and error responses.
+
+## Admin catalog API
+
+Use a bearer token issued by Auth with role `ADMIN`, issuer `spotix-auth`, and
+audience `spotix-api`. Missing or invalid tokens return 401. A valid `USER`
+token returns 403.
+
+| Method | Path | Request body / result |
+|---|---|---|
+| POST | `/api/admin/events` | `{title,description,venue}` → 201 event |
+| POST | `/api/admin/events/{eventId}/shows` | `{startsAt,saleOpensAt,saleClosesAt,status}` → 201 show |
+| POST | `/api/admin/shows/{showId}/seats` | `{seats:[{seatCode,price}]}` → 201 `{count}` |
+| POST | `/api/admin/shows/{showId}/publish` | Empty body → 200 show |
+
+Shows default to `DRAFT`. A show can be created `CLOSED`; publishing is a
+separate operation. Add up to 1,000 seats per batch while the show is a draft
+and before sales open. A conflicting seat code rolls back the entire batch.
+Publish a draft with seats before sales close. Repeat publish returns the same
+published show.
+
+A fresh database starts with an empty catalog. For a local demo, run from the
+`inventory-service` directory after startup (enter the local Inventory
+password at the prompt):
+
+```powershell
+psql -h localhost -p 5433 -U inventory_app -d inventory_db -v ON_ERROR_STOP=1 -f demo/seed-catalog.sql
+```

@@ -39,4 +39,17 @@ public class JdbcEventStore implements EventStore {
         return jdbc.query("SELECT " + COLUMNS + " FROM events e WHERE e.id = ? AND " + PUBLIC_EVENT,
                 MAPPER, id).stream().findFirst();
     }
+
+    @Override
+    public boolean exists(UUID id) {
+        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM events WHERE id = ?)", Boolean.class, id);
+    }
+
+    @Override
+    public Event insert(UUID id, String title, String description, String venue) {
+        return jdbc.queryForObject("""
+                INSERT INTO events(id, title, description, venue) VALUES (?, ?, ?, ?)
+                RETURNING id, title, description, venue, created_at
+                """, MAPPER, id, title, description, venue);
+    }
 }

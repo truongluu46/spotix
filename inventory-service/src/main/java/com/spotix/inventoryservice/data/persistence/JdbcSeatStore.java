@@ -29,4 +29,21 @@ public class JdbcSeatStore implements SeatStore {
                     expiry == null ? null : expiry.toInstant(), rs.getLong("version"));
         }, showId);
     }
+
+    @Override
+    public boolean existsForShow(UUID showId) {
+        return jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM show_seats WHERE show_id = ?)",
+                Boolean.class, showId);
+    }
+
+    @Override
+    public void insertAll(List<ShowSeat> seats) {
+        jdbc.batchUpdate("INSERT INTO show_seats(id, show_id, seat_code, price) VALUES (?, ?, ?, ?)",
+                seats, seats.size(), (statement, seat) -> {
+                    statement.setObject(1, seat.id());
+                    statement.setObject(2, seat.showId());
+                    statement.setString(3, seat.seatCode());
+                    statement.setLong(4, seat.price());
+                });
+    }
 }

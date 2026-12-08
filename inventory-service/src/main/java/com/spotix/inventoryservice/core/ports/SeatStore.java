@@ -7,4 +7,6 @@ import java.util.UUID;
 public interface SeatStore {
     /** Ordered by seatCode ASC, id ASC. Visibility of the show is checked by the use case. */
     List<ShowSeat> findByShowId(UUID showId);
+    boolean existsForShow(UUID showId);
+    void insertAll(List<ShowSeat> seats);
 }
