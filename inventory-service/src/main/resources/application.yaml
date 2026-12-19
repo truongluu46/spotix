@@ -22,6 +22,10 @@ spring:
 
 inventory:
   hold-duration-seconds: ${INVENTORY_HOLD_DURATION_SECONDS:300}
+  expiry:
+    enabled: ${INVENTORY_EXPIRY_ENABLED:true}
+    delay-ms: ${INVENTORY_EXPIRY_DELAY_MS:5000}
+    batch-size: ${INVENTORY_EXPIRY_BATCH_SIZE:100}
   jwt:
     public-key: ${INVENTORY_JWT_PUBLIC_KEY:}
 

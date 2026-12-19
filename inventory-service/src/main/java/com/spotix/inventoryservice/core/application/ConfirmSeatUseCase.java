@@ -3,12 +3,9 @@ package com.spotix.inventoryservice.core.application;
 import com.spotix.inventoryservice.core.domain.ConfirmSeat;
 import com.spotix.inventoryservice.core.domain.Envelope;
 import com.spotix.inventoryservice.core.domain.Reservation;
-import com.spotix.inventoryservice.core.domain.ReservationStatus;
-import com.spotix.inventoryservice.core.domain.ShowSeat;
 import com.spotix.inventoryservice.core.ports.DatabaseClock;
 import com.spotix.inventoryservice.core.ports.InboxStore;
 import com.spotix.inventoryservice.core.ports.ReservationStore;
-import com.spotix.inventoryservice.core.ports.SeatStore;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,15 +15,15 @@ import java.util.UUID;
 public class ConfirmSeatUseCase {
     private final InboxStore inbox;
     private final ReservationStore reservations;
-    private final SeatStore seats;
+    private final SeatHolds holds;
     private final DatabaseClock clock;
     private final SeatOutcomes outcomes;
 
-    public ConfirmSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatStore seats,
+    public ConfirmSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatHolds holds,
                               DatabaseClock clock, SeatOutcomes outcomes) {
         this.inbox = inbox;
         this.reservations = reservations;
-        this.seats = seats;
+        this.holds = holds;
         this.clock = clock;
         this.outcomes = outcomes;
     }
@@ -49,38 +46,28 @@ public class ConfirmSeatUseCase {
     }
 
     private void confirmHeld(Reservation reservation, UUID cause) {
-        var seat = lockHeldSeat(reservation);
+        holds.lock(reservation);
         var now = clock.now();
         if (!now.isBefore(reservation.expiresAt())) {
-            expire(reservation, seat, cause, now);
+            expire(reservation, cause, now);
             return;
         }
-        if (seats.sell(seat.id(), seat.showId(), reservation.bookingId())) {
-            var sold = reservations.updateOutcome(reservation.bookingId(), ReservationStatus.SOLD,
-                    reservation.amount(), reservation.currency(), reservation.expiresAt(), null);
-            outcomes.sold(sold, cause, now);
+        var sold = holds.trySell(reservation);
+        if (sold.isPresent()) {
+            outcomes.sold(sold.get(), cause, now);
             return;
         }
         // The guarded UPDATE may have crossed the deadline while both rows were locked.
-        var stillHeld = lockHeldSeat(reservation);
+        holds.lock(reservation);
         var afterUpdate = clock.now();
         if (afterUpdate.isBefore(reservation.expiresAt())) {
             throw new IllegalStateException("Locked and unexpired seat could not be sold");
         }
-        expire(reservation, stillHeld, cause, afterUpdate);
+        expire(reservation, cause, afterUpdate);
     }
 
-    private ShowSeat lockHeldSeat(Reservation reservation) {
-        var seat = seats.lockById(reservation.showSeatId(), reservation.showId())
-                .orElseThrow(() -> new IllegalStateException("Held reservation has no seat"));
-        seat.requireHeldFor(reservation);
-        return seat;
-    }
-
-    private void expire(Reservation reservation, ShowSeat seat, UUID cause, Instant now) {
-        seats.release(seat.id(), seat.showId(), reservation.bookingId());
-        var expired = reservations.updateOutcome(reservation.bookingId(), ReservationStatus.EXPIRED,
-                reservation.amount(), reservation.currency(), reservation.expiresAt(), "HOLD_EXPIRED");
+    private void expire(Reservation reservation, UUID cause, Instant now) {
+        var expired = holds.expire(reservation);
         outcomes.expired(expired, cause, now);
         outcomes.confirmationRejected(expired, cause, now);
     }

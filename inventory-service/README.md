@@ -91,8 +91,8 @@ event/show details and seat maps each use a read-only repeatable-read transactio
 
 Each public seat contains only `id`, `seatCode`, `price`, `currency`, `status`.
 Prices are integer VND amounts. `serverTime` is UTC from PostgreSQL's
-`clock_timestamp()`. Reads never release expired holds: stored `HELD` remains
-`HELD` until a seat command changes it. Internal ownership, expiry and version
+`clock_timestamp()`. Reads never release expired holds. A seat remains `HELD`
+until a command or the expiry job changes it. Internal ownership, expiry and version
 fields are excluded from the public view.
 
 Bad UUIDs or pagination return `400 INVALID_INPUT`; database failures return
@@ -146,8 +146,37 @@ with a new event ID replays `SeatSold` from the stored snapshot. If confirmation
 finds an expired hold, it returns the seat to `AVAILABLE`, records `EXPIRED`,
 and writes both `SeatExpired` and `SeatConfirmationRejected`.
 
+`ReleaseSeatUseCase` accepts a version 1 `ReleaseSeat` envelope with
+`{showId, showSeatId}`. It locks the reservation before the seat and checks the
+booking owner and deadline. A matching hold becomes `RELEASED`, retaining its
+price and deadline, and the seat becomes `AVAILABLE`. A release that arrives
+first records a `RELEASED` reservation even if the show or seat does not exist.
+This prevents a delayed reserve for the same booking from taking the seat.
+
+Each distinct release command writes `SeatReleased` on `seat.released` with
+`reservationStatus` and `outcome`. The possible outcomes are `RELEASED`,
+`RELEASE_BEFORE_RESERVE`, `ALREADY_RELEASED`, `ALREADY_EXPIRED`, `ALREADY_REJECTED`
+and `ALREADY_SOLD`. An `ALREADY_*` outcome leaves the reservation and seat
+unchanged. A duplicate event ID produces no additional message.
+
 The command use cases can be called directly by integration tests. Public HTTP
 exposes catalog reads and admin writes.
+
+### Automatic expiry
+
+By default, `SeatExpiryJob` waits 5 seconds between batches of up to 100 due
+holds. PostgreSQL determines which holds are due, ordered by deadline then
+booking ID. Each candidate runs in its own transaction. The worker skips
+locked or stale reservations, checks seat ownership, releases the seat,
+records `EXPIRED` and writes `SeatExpired` on `seat.expired` with no command
+causation ID. A failed transaction rolls back only that hold. The next pass
+revisits skipped and failed rows.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `INVENTORY_EXPIRY_ENABLED` | `true` | Enable scheduled expiry |
+| `INVENTORY_EXPIRY_DELAY_MS` | `5000` | Delay after a batch finishes, in milliseconds |
+| `INVENTORY_EXPIRY_BATCH_SIZE` | `100` | Maximum reservations per batch, at least 1 |
 
 ## Implementation checkpoint
 
@@ -157,20 +186,14 @@ exposes catalog reads and admin writes.
 | 4 | Admin JWT, create events/shows/seats, publish, demo seed | Done |
 | 5 | Atomic reserve, price snapshot, transactional inbox/outbox | Done |
 | 6 | Confirm seat, sold replay, expiry on late confirmation | Done |
-| 7 | Release command and scheduled expiry | Next |
-| 8 | PostgreSQL concurrency and recovery test suite | Planned |
+| 7 | Release command and scheduled expiry | Done |
+| 8 | PostgreSQL concurrency and recovery test suite | Next |
 | 9 | RabbitMQ command consumer and outbox publisher | Planned |
 
-1. **Commit 7.** Add `ReleaseSeatUseCase`, including release-before-reserve
-   tombstones and `SeatReleased` outcomes. Add an expiry job that scans held
-   reservations by deadline and processes each in its own transaction. Reuse
-   the existing seat release SQL and lock reservation before seat. Keep the
-   owner check, leave sold seats intact, and append outcomes in the same
-   transaction as the state changes.
-2. **Commit 8.** Verify 50–100 concurrent bookings for one seat, duplicate and
+1. **Commit 8.** Verify 50–100 concurrent bookings for one seat, duplicate and
    out-of-order commands, late release against a new owner, confirm versus
    expiry, and durable outbox state after restart on PostgreSQL.
-3. **Commit 9.** Consume version 1 reserve/confirm/release envelopes from
+2. **Commit 9.** Consume version 1 reserve/confirm/release envelopes from
    RabbitMQ. ACK after the use case commits. Publish persisted envelopes using
    confirms, leased claims, bounded retries and a dead-letter queue. Verify
    redelivery and publishing after a restart.

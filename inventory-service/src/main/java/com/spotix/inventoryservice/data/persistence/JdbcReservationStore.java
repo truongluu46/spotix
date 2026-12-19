@@ -8,6 +8,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -48,6 +49,31 @@ public class JdbcReservationStore implements ReservationStore {
     public Optional<Reservation> lockByBookingId(UUID bookingId) {
         return jdbc.query("SELECT " + COLUMNS + " FROM reservations WHERE booking_id = ? FOR UPDATE",
                 MAPPER, bookingId).stream().findFirst();
+    }
+
+    @Override
+    public List<DueHold> findDueHolds(DueHold after, int limit) {
+        String due = """
+                SELECT booking_id, expires_at FROM reservations
+                WHERE status = 'HELD' AND expires_at <= statement_timestamp()
+                """;
+        String order = " ORDER BY expires_at, booking_id LIMIT ?";
+        RowMapper<DueHold> mapper = (rs, row) ->
+                new DueHold(rs.getObject("booking_id", UUID.class), rs.getTimestamp("expires_at").toInstant());
+        if (after == null) {
+            return jdbc.query(due + order, mapper, limit);
+        }
+        return jdbc.query(due + "AND (expires_at, booking_id) > (?, ?)" + order,
+                mapper, Timestamp.from(after.expiresAt()), after.bookingId(), limit);
+    }
+
+    @Override
+    public Optional<Reservation> lockDueHold(UUID bookingId) {
+        return jdbc.query("SELECT " + COLUMNS + """
+                FROM reservations
+                WHERE booking_id = ? AND status = 'HELD' AND expires_at <= statement_timestamp()
+                FOR UPDATE SKIP LOCKED
+                """, MAPPER, bookingId).stream().findFirst();
     }
 
     @Override
