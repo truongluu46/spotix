@@ -1,11 +1,14 @@
 package com.spotix.inventoryservice.configuration;
 
-import com.spotix.inventoryservice.core.application.GetEventUseCase;
 import com.spotix.inventoryservice.core.application.CatalogAdminUseCase;
 import com.spotix.inventoryservice.core.application.ConfirmSeatUseCase;
+import com.spotix.inventoryservice.core.application.ExpireSeatUseCase;
+import com.spotix.inventoryservice.core.application.GetEventUseCase;
 import com.spotix.inventoryservice.core.application.GetShowSeatsUseCase;
 import com.spotix.inventoryservice.core.application.ListEventsUseCase;
+import com.spotix.inventoryservice.core.application.ReleaseSeatUseCase;
 import com.spotix.inventoryservice.core.application.ReserveSeatUseCase;
+import com.spotix.inventoryservice.core.application.SeatHolds;
 import com.spotix.inventoryservice.core.application.SeatOutcomes;
 import com.spotix.inventoryservice.core.ports.DatabaseClock;
 import com.spotix.inventoryservice.core.ports.EventStore;
@@ -14,12 +17,19 @@ import com.spotix.inventoryservice.core.ports.OutboxStore;
 import com.spotix.inventoryservice.core.ports.ReservationStore;
 import com.spotix.inventoryservice.core.ports.SeatStore;
 import com.spotix.inventoryservice.core.ports.ShowStore;
-import org.springframework.context.annotation.Bean;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 @Configuration
+@EnableScheduling
 public class ApplicationConfiguration {
+    @Bean
+    SeatHolds seatHolds(ReservationStore reservations, SeatStore seats) {
+        return new SeatHolds(reservations, seats);
+    }
+
     @Bean
     SeatOutcomes seatOutcomes(OutboxStore outbox) {
         return new SeatOutcomes(outbox);
@@ -33,9 +43,21 @@ public class ApplicationConfiguration {
     }
 
     @Bean
-    ConfirmSeatUseCase confirmSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatStore seats,
+    ConfirmSeatUseCase confirmSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatHolds holds,
                                           DatabaseClock clock, SeatOutcomes outcomes) {
-        return new ConfirmSeatUseCase(inbox, reservations, seats, clock, outcomes);
+        return new ConfirmSeatUseCase(inbox, reservations, holds, clock, outcomes);
+    }
+
+    @Bean
+    ReleaseSeatUseCase releaseSeatUseCase(InboxStore inbox, ReservationStore reservations, SeatHolds holds,
+                                          DatabaseClock clock, SeatOutcomes outcomes) {
+        return new ReleaseSeatUseCase(inbox, reservations, holds, clock, outcomes);
+    }
+
+    @Bean
+    ExpireSeatUseCase expireSeatUseCase(ReservationStore reservations, SeatHolds holds, DatabaseClock clock,
+                                       SeatOutcomes outcomes) {
+        return new ExpireSeatUseCase(reservations, holds, clock, outcomes);
     }
 
     @Bean

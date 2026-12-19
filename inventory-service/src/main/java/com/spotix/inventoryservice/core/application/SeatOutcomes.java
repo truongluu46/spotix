@@ -27,14 +27,18 @@ public class SeatOutcomes {
             case REJECTED -> append(reservation, cause, time, "SeatRejected", "seat.rejected",
                     Map.of("reason", reservation.reason() == null ? "REJECTED" : reservation.reason()));
             case EXPIRED -> expired(reservation, cause, time);
-            case RELEASED -> append(reservation, cause, time, "SeatReleased", "seat.released",
-                    Map.of("reservationStatus", reservation.status(), "outcome", "ALREADY_RELEASED"));
+            case RELEASED -> released(reservation, cause, time, "ALREADY_RELEASED");
         }
     }
 
     void sold(Reservation reservation, UUID cause, Instant time) {
         append(reservation, cause, time, "SeatSold", "seat.sold",
                 Map.of("amount", reservation.amount(), "currency", reservation.currency()));
+    }
+
+    void released(Reservation reservation, UUID cause, Instant time, String outcome) {
+        append(reservation, cause, time, "SeatReleased", "seat.released",
+                Map.of("reservationStatus", reservation.status(), "outcome", outcome));
     }
 
     void expired(Reservation reservation, UUID cause, Instant time) {

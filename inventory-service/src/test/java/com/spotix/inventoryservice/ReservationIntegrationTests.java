@@ -1,15 +1,19 @@
 package com.spotix.inventoryservice;
 
 import com.spotix.inventoryservice.core.application.ConfirmSeatUseCase;
+import com.spotix.inventoryservice.core.application.ExpireSeatUseCase;
+import com.spotix.inventoryservice.core.application.ReleaseSeatUseCase;
 import com.spotix.inventoryservice.core.application.ReserveSeatUseCase;
 import com.spotix.inventoryservice.core.domain.ConfirmSeat;
 import com.spotix.inventoryservice.core.domain.Envelope;
+import com.spotix.inventoryservice.core.domain.ReleaseSeat;
 import com.spotix.inventoryservice.core.domain.ReserveSeat;
 import com.spotix.inventoryservice.core.domain.ReservationStatus;
 import com.spotix.inventoryservice.core.domain.SeatStatus;
 import com.spotix.inventoryservice.core.ports.DatabaseClock;
 import com.spotix.inventoryservice.core.ports.ReservationStore;
 import com.spotix.inventoryservice.core.ports.SeatStore;
+import com.spotix.inventoryservice.entrypoints.scheduling.SeatExpiryJob;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +41,8 @@ class ReservationIntegrationTests {
 
     @Autowired ReserveSeatUseCase reserve;
     @Autowired ConfirmSeatUseCase confirm;
+    @Autowired ReleaseSeatUseCase release;
+    @Autowired ExpireSeatUseCase expiry;
     @Autowired ReservationStore reservations;
     @Autowired SeatStore seats;
     @Autowired DatabaseClock clock;
@@ -54,6 +60,7 @@ class ReservationIntegrationTests {
         registry.add("spring.flyway.schemas", () -> database.schema);
         registry.add("inventory.jwt.public-key", () -> "");
         registry.add("inventory.hold-duration-seconds", () -> 300);
+        registry.add("inventory.expiry.enabled", () -> false);
     }
 
     @AfterAll
@@ -169,14 +176,7 @@ class ReservationIntegrationTests {
     void lateConfirmationExpiresHoldAndEmitsBothOutcomes() {
         var bookingId = UUID.randomUUID();
         reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
-        database.jdbc.update("""
-                WITH expired AS (
-                    UPDATE reservations SET expires_at = clock_timestamp() - interval '1 second'
-                    WHERE booking_id = ? RETURNING expires_at, show_seat_id
-                )
-                UPDATE show_seats SET hold_expires_at = expired.expires_at
-                FROM expired WHERE show_seats.id = expired.show_seat_id
-                """, bookingId);
+        backdateHold(bookingId);
         var command = confirmCommand(bookingId);
         confirm.execute(command);
         confirm.execute(command);
@@ -212,6 +212,209 @@ class ReservationIntegrationTests {
         database.jdbc.update("UPDATE show_seats SET owner_booking_id = ? WHERE id = ?", bookingId, seatId);
         confirm.execute(command);
         assertThat(outcomeTypes(command.eventId())).containsExactly("SeatSold");
+    }
+
+    @Test
+    void releaseFreesTheSeatOnceAndCannotAffectItsNextOwner() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        var hold = reservations.findByBookingId(bookingId).orElseThrow();
+        var command = releaseCommand(bookingId);
+        release.execute(command);
+        release.execute(command);
+        assertReleaseOutcome(command, ReservationStatus.RELEASED, "RELEASED");
+        var released = reservations.findByBookingId(bookingId).orElseThrow();
+        assertThat(released.amount()).isEqualTo(hold.amount());
+        assertThat(released.currency()).isEqualTo(hold.currency());
+        assertThat(released.expiresAt()).isEqualTo(hold.expiresAt());
+        var available = seats.findByShowId(showId).getFirst();
+        assertThat(available.status()).isEqualTo(SeatStatus.AVAILABLE);
+        assertThat(available.ownerBookingId()).isNull();
+        assertThat(available.holdExpiresAt()).isNull();
+        assertThat(available.version()).isEqualTo(2);
+
+        var nextOwner = UUID.randomUUID();
+        reserve.execute(reserveCommand(nextOwner, clock.now().plusSeconds(30)));
+        assertThat(seats.findByShowId(showId).getFirst().ownerBookingId()).isEqualTo(nextOwner);
+        assertReleasePreservesState(bookingId, ReservationStatus.RELEASED);
+    }
+
+    @Test
+    void releaseBeforeReservePreventsLateHold() {
+        var bookingId = UUID.randomUUID();
+        var command = releaseCommand(bookingId);
+        release.execute(command);
+        assertReleaseOutcome(command, ReservationStatus.RELEASED, "RELEASE_BEFORE_RESERVE");
+        var tombstone = reservations.findByBookingId(bookingId).orElseThrow();
+        assertThat(tombstone.status()).isEqualTo(ReservationStatus.RELEASED);
+        assertThat(tombstone.reason()).isEqualTo("RELEASE_BEFORE_RESERVE");
+
+        var late = reserveCommand(bookingId, clock.now().plusSeconds(30));
+        reserve.execute(late);
+        assertReleaseOutcome(late, ReservationStatus.RELEASED, "ALREADY_RELEASED");
+        assertThat(reservations.findByBookingId(bookingId)).contains(tombstone);
+        var seat = seats.findByShowId(showId).getFirst();
+        assertThat(seat.status()).isEqualTo(SeatStatus.AVAILABLE);
+        assertThat(seat.version()).isZero();
+    }
+
+    @Test
+    void releasePreservesExpiredSoldAndRejectedReservations() {
+        var expired = UUID.randomUUID();
+        reserve.execute(reserveCommand(expired, clock.now().plusSeconds(30)));
+        backdateHold(expired);
+        confirm.execute(confirmCommand(expired));
+        var sold = UUID.randomUUID();
+        reserve.execute(reserveCommand(sold, clock.now().plusSeconds(30)));
+        confirm.execute(confirmCommand(sold));
+        var rejected = UUID.randomUUID();
+        reserve.execute(reserveCommand(rejected, clock.now().plusSeconds(30)));
+
+        assertReleasePreservesState(expired, ReservationStatus.EXPIRED);
+        assertReleasePreservesState(sold, ReservationStatus.SOLD);
+        assertReleasePreservesState(rejected, ReservationStatus.REJECTED);
+    }
+
+    @Test
+    void releaseRejectsMismatchedIdentityAndOwnerWithoutConsumingMessages() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        var wrongSeat = new Envelope<>(UUID.randomUUID(), "ReleaseSeat", 1, clock.now(), bookingId, null,
+                bookingId, new ReleaseSeat(showId, UUID.randomUUID()));
+        assertThatThrownBy(() -> release.execute(wrongSeat)).isInstanceOf(IllegalArgumentException.class);
+        var command = releaseCommand(bookingId);
+        var otherOwner = UUID.randomUUID();
+        database.jdbc.update("UPDATE show_seats SET owner_booking_id = ? WHERE id = ?", otherOwner, seatId);
+        assertThatThrownBy(() -> release.execute(command)).isInstanceOf(IllegalStateException.class);
+        assertThat(seats.findByShowId(showId).getFirst().ownerBookingId()).isEqualTo(otherOwner);
+        assertThat(reservations.findByBookingId(bookingId).orElseThrow().status()).isEqualTo(ReservationStatus.HELD);
+        assertThat(database.jdbc.queryForObject("SELECT count(*) FROM inbox_messages", Integer.class)).isOne();
+        assertThat(outcomeTypes(wrongSeat.eventId())).isEmpty();
+        assertThat(outcomeTypes(command.eventId())).isEmpty();
+    }
+
+    @Test
+    void failedReleaseOutboxWritePreservesHoldAndAllowsRetry() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        var hold = reservations.findByBookingId(bookingId).orElseThrow();
+        var seat = seats.findByShowId(showId).getFirst();
+        var command = releaseCommand(bookingId);
+        database.jdbc.execute("""
+                ALTER TABLE outbox_events ADD CONSTRAINT reject_release CHECK (event_type <> 'SeatReleased')
+                """);
+        try {
+            assertThatThrownBy(() -> release.execute(command)).isInstanceOf(DataIntegrityViolationException.class);
+            assertThat(reservations.findByBookingId(bookingId)).contains(hold);
+            assertThat(seats.findByShowId(showId).getFirst()).isEqualTo(seat);
+        } finally {
+            database.jdbc.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_release");
+        }
+        release.execute(command);
+        assertReleaseOutcome(command, ReservationStatus.RELEASED, "RELEASED");
+    }
+
+    @Test
+    void expiryRechecksDeadlineAndIgnoresStaleCandidatesAfterRebooking() {
+        var bookingId = UUID.randomUUID();
+        reserve.execute(reserveCommand(bookingId, clock.now().plusSeconds(30)));
+        assertThat(expiry.findDueHolds(null, 10)).isEmpty();
+        expiry.execute(bookingId);
+        assertThat(reservations.findByBookingId(bookingId).orElseThrow().status()).isEqualTo(ReservationStatus.HELD);
+
+        backdateHold(bookingId);
+        var candidate = expiry.findDueHolds(null, 10).getFirst();
+        release.execute(releaseCommand(bookingId));
+        var newOwner = UUID.randomUUID();
+        reserve.execute(reserveCommand(newOwner, clock.now().plusSeconds(30)));
+        expiry.execute(candidate.bookingId());
+        assertThat(reservations.findByBookingId(bookingId).orElseThrow().status()).isEqualTo(ReservationStatus.RELEASED);
+        assertThat(seats.findByShowId(showId).getFirst().ownerBookingId()).isEqualTo(newOwner);
+        assertThat(expiredBookings()).isEmpty();
+    }
+
+    @Test
+    void failedExpiryRollsBackOnlyItsOwnSeatAndRetriesOnNextPass() {
+        var first = UUID.randomUUID();
+        var second = UUID.randomUUID();
+        reserve.execute(reserveCommand(first, clock.now().plusSeconds(30)));
+        backdateHold(first);
+        var firstSeat = seats.findByShowId(showId).getFirst();
+        var secondSeatId = UUID.randomUUID();
+        database.jdbc.update("INSERT INTO show_seats(id, show_id, seat_code, price) VALUES (?, ?, 'A2', ?)",
+                secondSeatId, showId, PRICE);
+        reserve.execute(new Envelope<>(UUID.randomUUID(), "ReserveSeat", 1, clock.now(), second, null,
+                second, new ReserveSeat(showId, secondSeatId, clock.now().plusSeconds(30))));
+        backdateHold(second);
+        var job = new SeatExpiryJob(expiry, 10);
+        database.jdbc.execute("""
+                ALTER TABLE outbox_events ADD CONSTRAINT reject_first_expiry
+                CHECK (event_type <> 'SeatExpired' OR booking_id <> '%s')
+                """.formatted(first));
+        try {
+            job.run();
+            assertThat(expiredBookings()).containsExactly(second);
+            assertThat(reservations.findByBookingId(first).orElseThrow().status()).isEqualTo(ReservationStatus.HELD);
+            assertThat(seats.findByShowId(showId).getFirst()).isEqualTo(firstSeat);
+            assertThat(seats.findByShowId(showId).getLast().status()).isEqualTo(SeatStatus.AVAILABLE);
+        } finally {
+            database.jdbc.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_first_expiry");
+        }
+        job.run();
+        job.run();
+        expiry.execute(first);
+        assertThat(expiredBookings()).containsExactlyInAnyOrder(first, second);
+        var expired = reservations.findByBookingId(first).orElseThrow();
+        assertThat(expired.status()).isEqualTo(ReservationStatus.EXPIRED);
+        assertThat(expired.amount()).isEqualTo(PRICE);
+        assertThat(expired.reason()).isEqualTo("HOLD_EXPIRED");
+        var late = confirmCommand(first);
+        confirm.execute(late);
+        assertThat(outcomeTypes(late.eventId())).containsExactly("SeatConfirmationRejected");
+    }
+
+    private List<UUID> expiredBookings() {
+        return database.jdbc.queryForList("""
+                SELECT booking_id FROM outbox_events WHERE event_type = 'SeatExpired'
+                  AND routing_key = 'seat.expired' AND payload->>'causationId' IS NULL
+                  AND payload->'payload'->>'reservationStatus' = 'EXPIRED'
+                """, UUID.class);
+    }
+
+    private void assertReleasePreservesState(UUID bookingId, ReservationStatus status) {
+        var reservation = reservations.findByBookingId(bookingId).orElseThrow();
+        assertThat(reservation.status()).isEqualTo(status);
+        var seat = seats.findByShowId(showId).getFirst();
+        var command = releaseCommand(bookingId);
+        release.execute(command);
+        assertReleaseOutcome(command, status, "ALREADY_" + status.name());
+        assertThat(reservations.findByBookingId(bookingId)).contains(reservation);
+        assertThat(seats.findByShowId(showId).getFirst()).isEqualTo(seat);
+    }
+
+    private void assertReleaseOutcome(Envelope<?> command, ReservationStatus status, String outcome) {
+        assertThat(outcomeTypes(command.eventId())).containsExactly("SeatReleased");
+        assertThat(database.jdbc.queryForObject("""
+                SELECT payload->'payload'->>'outcome' FROM outbox_events
+                WHERE booking_id = ? AND payload->>'causationId' = ? AND routing_key = 'seat.released'
+                  AND payload->'payload'->>'reservationStatus' = ?
+                """, String.class, command.bookingId(), command.eventId().toString(), status.name())).isEqualTo(outcome);
+    }
+
+    private void backdateHold(UUID bookingId) {
+        database.jdbc.update("""
+                WITH expired AS (
+                    UPDATE reservations SET expires_at = clock_timestamp() - interval '1 second'
+                    WHERE booking_id = ? RETURNING expires_at, show_seat_id
+                )
+                UPDATE show_seats SET hold_expires_at = expired.expires_at
+                FROM expired WHERE show_seats.id = expired.show_seat_id
+                """, bookingId);
+    }
+
+    private Envelope<ReleaseSeat> releaseCommand(UUID bookingId) {
+        return new Envelope<>(UUID.randomUUID(), "ReleaseSeat", 1, clock.now(), bookingId, null,
+                bookingId, new ReleaseSeat(showId, seatId));
     }
 
     private Envelope<ReserveSeat> reserveCommand(UUID bookingId, Instant deadline) {

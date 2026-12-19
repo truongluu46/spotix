@@ -73,6 +73,7 @@ class CatalogIntegrationTests {
         registry.add("spring.flyway.default-schema", () -> database.schema);
         registry.add("spring.flyway.schemas", () -> database.schema);
         registry.add("inventory.jwt.public-key", () -> publicKey.toUri().toString());
+        registry.add("inventory.expiry.enabled", () -> false);
     }
 
     @AfterAll
